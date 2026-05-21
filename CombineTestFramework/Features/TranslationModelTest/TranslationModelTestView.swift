@@ -10,6 +10,7 @@ enum PipelineMode: String, CaseIterable {
     case foundTokID = "4. Tok->Found (ID)"
     case foundNoTokID = "5. Found Only (ID) No Tok"
     case foundTransNoTok = "6. Trans(EN)->Found->Trans(ID) No Tok"
+    case taggerTrans = "7. Trans(EN)->Tagger->Trans(ID)"
 }
 
 @available(iOS 18.0, *)
@@ -31,12 +32,13 @@ struct TranslationModelTestView: View {
     @State private var idToEnConfig: TranslationSession.Configuration?
     @State private var enToIdConfig: TranslationSession.Configuration?
     
+    // An array of unique IDs. Appending a new UUID creates a new hidden view,
+    // guaranteeing .translationTask triggers without crashing the daemon.
+    @State private var translationTaskViews: [UUID] = [UUID()]
+    
     // Temporary variables to hold data during async operations
     @State private var tempEnglishTranslation = ""
     @State private var tempFoundationModelChunks: [String] = []
-    
-    // Force refresh ID for translation tasks
-    @State private var pipelineRunID = UUID()
     
     var body: some View {
         ScrollView {
@@ -105,8 +107,14 @@ struct TranslationModelTestView: View {
                 // 4. Foundation Model Breakdown
                 if !foundationModelChunks.isEmpty {
                     VStack(alignment: .leading) {
-                        Text("4. Foundation Model (Activity Breakdown)").font(.headline)
-                        Text("Simulasi memecah instruksi kompleks menjadi aktivitas individual.").font(.caption).foregroundColor(.gray)
+                        if selectedMode == .taggerTrans {
+                            Text("4. Activity Breakdown (NLTagger)").font(.headline)
+                            Text("Memecah kalimat berdasarkan tanda baca/konjungsi yang diikuti kata kerja.").font(.caption).foregroundColor(.gray)
+                        } else {
+                            Text("4. Foundation Model (Activity Breakdown)").font(.headline)
+                            Text("Simulasi memecah instruksi kompleks menjadi aktivitas individual.").font(.caption).foregroundColor(.gray)
+                        }
+                        
                         ForEach(0..<foundationModelChunks.count, id: \.self) { index in
                             Text("- \(foundationModelChunks[index])")
                                 .padding(.leading, 10)
@@ -128,68 +136,130 @@ struct TranslationModelTestView: View {
                     }
                 }
                 
-                // Hidden view to host translation tasks and force refresh on re-runs
-                Color.clear
-                    .frame(width: 0, height: 0)
-                    .id(pipelineRunID)
-                    .translationTask(idToEnConfig) { session in
-                        do {
-                            progressText = "Translating ID -> EN..."
-                            let textToTranslate = useAutoCapitalization ? preprocessText(originalText) : originalText
-                            let response = try await session.translate(textToTranslate)
-                            
-                            await MainActor.run {
-                                self.englishTranslation = response.targetText
-                                self.tempEnglishTranslation = response.targetText
-                                
-                                if selectedMode == .fullPipeline {
-                                    self.processFoundationModel(input: response.targetText, isEnglish: true, useTokenizer: true)
-                                } else if selectedMode == .translateTokenize {
-                                    self.processTokenizeOnly(isEnglish: true)
-                                } else if selectedMode == .foundTransNoTok {
-                                    self.processFoundationModel(input: response.targetText, isEnglish: true, useTokenizer: false)
-                                }
-                            }
-                        } catch {
-                            print("Translation ID to EN Error: \(error)")
-                            await MainActor.run { isProcessing = false }
-                        }
-                    }
-                    .translationTask(enToIdConfig) { session in
-                        do {
-                            progressText = "Translating EN -> ID..."
-                            
-                            var translatedFinal: [String] = []
-                            for chunk in tempFoundationModelChunks {
-                                // Context Injection
-                                let response = try await session.translate("Cooking step: \(chunk)")
-                                var finalID = response.targetText
-                                finalID = finalID.replacingOccurrences(of: "Langkah memasak: ", with: "", options: .caseInsensitive)
-                                finalID = finalID.replacingOccurrences(of: "Instruksi memasak: ", with: "", options: .caseInsensitive)
-                                finalID = finalID.replacingOccurrences(of: "Langkah memasak:", with: "", options: .caseInsensitive)
-                                finalID = finalID.replacingOccurrences(of: "Instruksi memasak:", with: "", options: .caseInsensitive)
-                                
-                                translatedFinal.append(finalID.trimmingCharacters(in: .whitespacesAndNewlines).capitalized)
-                            }
-                            
-                            await MainActor.run {
-                                self.finalIndonesianChunks = translatedFinal
-                                self.isProcessing = false
-                                self.progressText = "Completed"
-                            }
-                        } catch {
-                            print("Translation EN to ID Error: \(error)")
-                            await MainActor.run { isProcessing = false }
-                        }
-                    }
+                // Hidden view to host translation tasks safely
+                ForEach(translationTaskViews, id: \.self) { taskId in
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .translationTask(taskId == translationTaskViews.last ? idToEnConfig : nil) { session in await handleIdToEnSession(session) }
+                        .translationTask(taskId == translationTaskViews.last ? enToIdConfig : nil) { session in await handleEnToIdSession(session) }
+                }
             }
             .padding()
         }
         .navigationTitle("Pipeline Test")
-
+    }
+    
+    // Extracted logic to keep code clean and reusable
+    private func handleIdToEnSession(_ session: TranslationSession) async {
+        print("[DEBUG] handleIdToEnSession triggered")
+        do {
+            await MainActor.run { progressText = "Translating ID -> EN..." }
+            let textToTranslate = useAutoCapitalization ? preprocessText(originalText) : originalText
+            print("[DEBUG] textToTranslate: \(textToTranslate)")
+            
+            // Wait up to 10 seconds or throw error if it hangs
+            let response = try await withThrowingTaskGroup(of: TranslationSession.Response.self) { group in
+                group.addTask { return try await session.translate(textToTranslate) }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 10_000_000_000) // 10s timeout
+                    throw CancellationError()
+                }
+                let result = try await group.next()!
+                group.cancelAll()
+                return result
+            }
+            print("[DEBUG] Translation success: \(response.targetText)")
+            
+            await MainActor.run {
+                self.englishTranslation = response.targetText
+                self.tempEnglishTranslation = response.targetText
+                print("[DEBUG] Step 1 Output (ID->EN): \(self.englishTranslation)")
+                
+                if selectedMode == .fullPipeline {
+                    self.processFoundationModel(input: response.targetText, isEnglish: true, useTokenizer: true)
+                } else if selectedMode == .translateTokenize {
+                    self.processTokenizeOnly(isEnglish: true)
+                } else if selectedMode == .foundTransNoTok {
+                    self.processFoundationModel(input: response.targetText, isEnglish: true, useTokenizer: false)
+                } else if selectedMode == .taggerTrans {
+                    self.processWithTagger(input: response.targetText, isEnglish: true)
+                }
+            }
+        } catch {
+            print("[DEBUG] Translation ID to EN Error: \(error)")
+            await MainActor.run {
+                isProcessing = false
+                progressText = "Failed (Retry)"
+            }
+        }
+    }
+    
+    private func handleEnToIdSession(_ session: TranslationSession) async {
+        print("[DEBUG] handleEnToIdSession triggered")
+        do {
+            await MainActor.run { progressText = "Translating EN -> ID..." }
+            print("[DEBUG] Assembling batch text for translation...")
+            // Join all chunks into a single string separated by newlines to avoid calling .translate() rapidly in a loop.
+            // Rapid consecutive calls to iOS 18 TranslationSession crash the daemon or hang.
+            let combinedInput = tempFoundationModelChunks.map { chunk in
+                if selectedMode == .taggerTrans {
+                    return chunk // No foundation prompt for Tagger mode
+                } else {
+                    return "Cooking step: \(chunk)"
+                }
+            }.joined(separator: "\n")
+            print("[DEBUG] Combined input lines: \(tempFoundationModelChunks.count)")
+            
+            // Wait up to 10 seconds or throw error if it hangs
+            let response = try await withThrowingTaskGroup(of: TranslationSession.Response.self) { group in
+                group.addTask { return try await session.translate(combinedInput) }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 10_000_000_000) // 10s timeout
+                    throw CancellationError()
+                }
+                let result = try await group.next()!
+                group.cancelAll()
+                return result
+            }
+            
+            print("[DEBUG] Batch Translation success")
+            var translatedFinal: [String] = []
+            let translatedLines = response.targetText.components(separatedBy: "\n")
+            
+            for line in translatedLines {
+                var finalID = line
+                finalID = finalID.replacingOccurrences(of: "Langkah memasak: ", with: "", options: .caseInsensitive)
+                finalID = finalID.replacingOccurrences(of: "Instruksi memasak: ", with: "", options: .caseInsensitive)
+                finalID = finalID.replacingOccurrences(of: "Langkah memasak:", with: "", options: .caseInsensitive)
+                finalID = finalID.replacingOccurrences(of: "Instruksi memasak:", with: "", options: .caseInsensitive)
+                
+                let cleaned = finalID.trimmingCharacters(in: .whitespacesAndNewlines).capitalized
+                if !cleaned.isEmpty {
+                    translatedFinal.append(cleaned)
+                }
+            }
+            
+            await MainActor.run {
+                self.finalIndonesianChunks = translatedFinal
+                self.isProcessing = false
+                self.progressText = "Completed"
+                
+                print("[DEBUG] Step 3 Output (EN->ID Final Results):")
+                for (i, chunk) in self.finalIndonesianChunks.enumerated() {
+                    print("  [\(i+1)] \(chunk)")
+                }
+            }
+        } catch {
+            print("[DEBUG] Translation EN to ID Error: \(error)")
+            await MainActor.run {
+                isProcessing = false
+                progressText = "Failed (Retry)"
+            }
+        }
     }
     
     private func startPipeline() {
+        print("[DEBUG] startPipeline() triggered")
         englishTranslation = ""
         sentenceChunks = []
         foundationModelChunks = []
@@ -198,15 +268,18 @@ struct TranslationModelTestView: View {
         isProcessing = true
         progressText = "Starting..."
         
-        // Force the translation view to recreate so it picks up the new config 100% of the time
-        pipelineRunID = UUID()
-        
+        // Reset configs
         idToEnConfig = nil
         enToIdConfig = nil
         
-        let localInput = useAutoCapitalization ? preprocessText(originalText) : originalText
+        // Spawn a brand new translation view modifier by appending a new UUID
+        translationTaskViews.append(UUID())
         
-        if selectedMode == .fullPipeline || selectedMode == .translateTokenize || selectedMode == .foundTransNoTok {
+        let localInput = useAutoCapitalization ? preprocessText(originalText) : originalText
+        print("[DEBUG] localInput length: \(localInput.count)")
+        
+        if selectedMode == .fullPipeline || selectedMode == .translateTokenize || selectedMode == .foundTransNoTok || selectedMode == .taggerTrans {
+            print("[DEBUG] Scheduling ID -> EN configuration change...")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 self.idToEnConfig = TranslationSession.Configuration(
                     source: Locale.Language(identifier: "id-ID"),
@@ -214,10 +287,13 @@ struct TranslationModelTestView: View {
                 )
             }
         } else if selectedMode == .tokenizeOnly {
+            print("[DEBUG] Running processTokenizeOnly directly")
             processTokenizeOnly(isEnglish: false, input: localInput)
         } else if selectedMode == .foundTokID {
+            print("[DEBUG] Running processFoundationModel (Tok) directly")
             processFoundationModel(input: localInput, isEnglish: false, useTokenizer: true)
         } else if selectedMode == .foundNoTokID {
+            print("[DEBUG] Running processFoundationModel (No Tok) directly")
             processFoundationModel(input: localInput, isEnglish: false, useTokenizer: false)
         }
     }
@@ -237,6 +313,11 @@ struct TranslationModelTestView: View {
         }
         
         self.sentenceChunks = extractedSentences
+        print("[DEBUG] Step 2a Output (NLTokenizer Chunks):")
+        for (i, sentence) in extractedSentences.enumerated() {
+            print("  [\(i+1)] \(sentence)")
+        }
+        
         if endPipeline {
             self.isProcessing = false
             self.progressText = "Completed"
@@ -293,8 +374,117 @@ struct TranslationModelTestView: View {
         self.foundationModelChunks = extractedActivities
         self.tempFoundationModelChunks = extractedActivities
         
+        print("[DEBUG] Step 2 Output (Foundation Model Chunks):")
+        for (i, act) in extractedActivities.enumerated() {
+            print("  [\(i+1)] \(act)")
+        }
+        
         if isEnglish {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self.enToIdConfig = TranslationSession.Configuration(
+                    source: Locale.Language(identifier: "en-US"),
+                    target: Locale.Language(identifier: "id-ID")
+                )
+            }
+        } else {
+            self.isProcessing = false
+            self.progressText = "Completed"
+        }
+    }
+    
+    private func processWithTagger(input: String, isEnglish: Bool) {
+        progressText = isEnglish ? "NLTagger Processing (EN)..." : "NLTagger Processing (ID)..."
+        self.sentenceChunks = [] // Hide Tokenizer UI initially
+        
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        let options: NLTagger.Options = [.omitWhitespace]
+        
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = input
+        
+        var extractedActivities: [String] = []
+        
+        tokenizer.enumerateTokens(in: input.startIndex..<input.endIndex) { tokenRange, _ in
+            let sentence = String(input[tokenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            tagger.string = sentence
+            
+            var lastIndex = sentence.startIndex
+            let splitTriggers = isEnglish ? ["and", "then", "after", "next"] : ["dan", "lalu", "kemudian", "setelah", "terus"]
+            var potentialSplitPoint: String.Index? = nil
+            
+            // Dictionary to correct Apple's ML model mistakes (e.g. sauté is often tagged Adjective, flavoring as Verb)
+            let knownVerbs = [
+                "cook", "season", "preheat", "marinate", "chop", "add", "put", "pour", "shake", "peel",
+                "slice", "knead", "drain", "mince", "mix", "combine", "grate", "cut", "split", "dice",
+                "whip", "blend", "beat", "whisk", "dust", "stir", "cover", "melt", "grease", "spread",
+                "caramelise", "caramelize", "frost", "glaze", "cool", "shape", "roll", "defrost",
+                "boil", "bake", "grill", "fry", "deep-fry", "saute", "sauté", "roast", "steam",
+                "simmer", "blanch", "broil", "poach", "braise", "stir-fry", "smoke", "stew",
+                "remove", "heat", "serve", "continue", "prepare", "place", "set", "let", "uncover", "turn"
+            ]
+            let falseVerbs = [
+                "flavoring", "leaves", "granulated", "spices", "seasoning", "dressing", 
+                "minced", "chopped", "sliced", "diced", "peeled", "grated", "mashed", "crushed",
+                "lemongrass", "ginger", "galangal", "garlic", "onion", "shallot", "tomato", 
+                "chili", "pepper", "chicken", "beef", "pork", "fish", "salt", "sugar", "water", 
+                "oil", "sauce", "powder"
+            ]
+            
+            tagger.enumerateTags(in: sentence.startIndex..<sentence.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, wordRange in
+                let word = String(sentence[wordRange])
+                let lowerWord = word.lowercased()
+                
+                if splitTriggers.contains(lowerWord) {
+                    if potentialSplitPoint == nil {
+                        potentialSplitPoint = wordRange.lowerBound
+                    }
+                } else {
+                    var isVerb = false
+                    if let tag = tag, (tag == .verb || tag == .idiom) {
+                        isVerb = true
+                    }
+                    
+                    if isEnglish {
+                        if knownVerbs.contains(lowerWord) { isVerb = true }
+                        if falseVerbs.contains(lowerWord) { isVerb = false }
+                    }
+                    
+                    if isVerb {
+                        if let splitIndex = potentialSplitPoint {
+                            let chunk = String(sentence[lastIndex..<splitIndex]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+                            if !chunk.isEmpty {
+                                extractedActivities.append(chunk.prefix(1).capitalized + chunk.dropFirst())
+                            }
+                            lastIndex = wordRange.lowerBound
+                            potentialSplitPoint = nil
+                        }
+                    } else if let tag = tag, (tag == .adverb || tag == .particle) {
+                        // Keep potential split point alive for adverbs (e.g. "and carefully fry")
+                    } else {
+                        // Reset for nouns, adjectives, etc. (e.g. "and cucumbers" -> don't split)
+                        potentialSplitPoint = nil
+                    }
+                }
+                return true
+            }
+            
+            let finalChunk = String(sentence[lastIndex..<sentence.endIndex]).trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+            if !finalChunk.isEmpty {
+                extractedActivities.append(finalChunk.prefix(1).capitalized + finalChunk.dropFirst())
+            }
+            return true
+        }
+        
+        self.foundationModelChunks = extractedActivities
+        self.tempFoundationModelChunks = extractedActivities
+        
+        print("[DEBUG] Step 2 Output (NLTagger Activity Chunks):")
+        for (i, act) in extractedActivities.enumerated() {
+            print("  [\(i+1)] \(act)")
+        }
+        
+        if isEnglish {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 self.enToIdConfig = TranslationSession.Configuration(
                     source: Locale.Language(identifier: "en-US"),
                     target: Locale.Language(identifier: "id-ID")
